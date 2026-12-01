@@ -69,7 +69,7 @@ like `cs add`. The browser must sign in to the intended account.
 | `cx del <alias>` | Forget an alias without logging out |
 | `cx whoami` | Show live login, selected account, and managed session identities |
 | `cx refresh` | Capture newer live credentials after an external login |
-| `cx usage [--live]` | Show cached usage, or fetch fresh observations |
+| `cx usage [--live] [--json]` | Show cached usage, or fetch fresh observations; use `--json` for a JSON array |
 | `cx resets [alias]` | List available rate-limit reset credits, soonest expiry first |
 | `cx reset [alias] [--credit N] [-y]` | Spend a reset credit; defaults to the current account and the soonest-expiring credit |
 | `cx --help` / `cx --version` | Help and version |

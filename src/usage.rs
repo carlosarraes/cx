@@ -254,6 +254,66 @@ fn format_sessions(c: SessionCount) -> String {
     }
 }
 
+fn activity_phrase(state: &State, alias: &str, now: i64) -> String {
+    let (activity, since) = if state.current.as_deref() == Some(alias) {
+        ("running", state.current_since)
+    } else {
+        ("idle", state.last_active_at.get(alias).copied())
+    };
+    match since {
+        Some(since) => format!("{activity} {}", format_duration(now.saturating_sub(since))),
+        None => activity.into(),
+    }
+}
+
+pub fn format_json(
+    state: &State,
+    now: i64,
+    sessions: &BTreeMap<String, SessionCount>,
+) -> serde_json::Value {
+    serde_json::Value::Array(
+        state
+            .accounts
+            .iter()
+            .map(|(alias, account)| {
+                let mut windows = serde_json::json!({"5h": null, "7d": null});
+                if let Some(usage) = &account.usage {
+                    for window in [&usage.primary, &usage.secondary].into_iter().flatten() {
+                        let key = match window.limit_window_seconds {
+                            Some(18000) => "5h",
+                            Some(604800) => "7d",
+                            _ => continue,
+                        };
+                        let resets_at = window
+                            .resets_at
+                            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                            .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                        windows[key] =
+                            serde_json::json!({"pct": window.used_percent, "resets_at": resets_at});
+                    }
+                }
+                let mut row = serde_json::json!({
+                    "alias": alias,
+                    "sessions": sessions.get(alias).copied().unwrap_or_default().active,
+                    "windows": windows,
+                    "last_login": activity_phrase(state, alias, now),
+                });
+                if account.revoked() {
+                    row["error"] =
+                        format!("login revoked, run `{}`", auth::reauth_command(alias)).into();
+                } else if !account
+                    .usage
+                    .as_ref()
+                    .is_some_and(|u| u.primary.is_some() || u.secondary.is_some())
+                {
+                    row["error"] = "usage unknown (run `cx usage --live`)".into();
+                }
+                row
+            })
+            .collect(),
+    )
+}
+
 pub fn format_lines_colored(
     state: &State,
     now: i64,
@@ -265,7 +325,6 @@ pub fn format_lines_colored(
         .accounts
         .iter()
         .map(|(alias, account)| {
-            let current = state.current.as_ref() == Some(alias);
             let known = account
                 .usage
                 .as_ref()
@@ -297,15 +356,7 @@ pub fn format_lines_colored(
             if !known && !account.revoked() {
                 parts.insert(0, "?? usage unknown (run `cx usage --live`)".into());
             }
-            let (activity, since) = if current {
-                ("running", state.current_since)
-            } else {
-                ("idle", state.last_active_at.get(alias).copied())
-            };
-            let activity = match since {
-                Some(since) => format!("{activity} {}", format_duration(now.saturating_sub(since))),
-                None => activity.into(),
-            };
+            let activity = activity_phrase(state, alias, now);
             parts.push(activity);
             if let Some(usage) = account.usage.as_ref().filter(|_| !account.revoked()) {
                 let age = now.saturating_sub(usage.observed_at);
@@ -377,6 +428,73 @@ fn color_window(text: String, percent: f64, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_usage_maps_windows_and_activity() {
+        let mut state = State::default();
+        for alias in ["a", "b", "c"] {
+            state.accounts.insert(
+                alias.into(),
+                serde_json::from_value(serde_json::json!({
+                    "email": "fixture@example.test", "account_id": alias, "data": {}
+                }))
+                .unwrap(),
+            );
+        }
+        state.current = Some("a".into());
+        state.current_since = Some(0);
+        state.accounts.get_mut("a").unwrap().usage = Some(Observation {
+            primary: Some(Window {
+                used_percent: 48.0,
+                resets_at: Some(0),
+                limit_window_seconds: Some(604800),
+            }),
+            secondary: Some(Window {
+                used_percent: 12.0,
+                resets_at: None,
+                limit_window_seconds: Some(18000),
+            }),
+            observed_at: 0,
+            allowed: true,
+        });
+        state.accounts.get_mut("c").unwrap().login_revoked_at = Some(0);
+        let sessions = count_sessions([("a", false), ("a", true)]);
+        let rows = format_json(&state, 3600, &sessions);
+        assert_eq!(rows[0]["sessions"], 2);
+        assert_eq!(rows[0]["windows"]["7d"]["pct"], 48.0);
+        assert_eq!(
+            rows[0]["windows"]["7d"]["resets_at"],
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(rows[0]["windows"]["5h"]["pct"], 12.0);
+        assert!(rows[0]["windows"]["5h"]["resets_at"].is_null());
+        assert!(rows[0].get("error").is_none());
+        assert_eq!(rows[0]["last_login"], "running 1h00m");
+        assert!(format_lines_colored(&state, 3600, &sessions, false)[0].contains("running 1h00m"));
+        assert_eq!(rows[1]["last_login"], "idle");
+        assert_eq!(rows[1]["error"], "usage unknown (run `cx usage --live`)");
+        assert!(rows[1]["windows"]["5h"].is_null());
+        assert_eq!(
+            rows[2]["error"],
+            format!("login revoked, run `{}`", auth::reauth_command("c"))
+        );
+        state
+            .accounts
+            .get_mut("a")
+            .unwrap()
+            .usage
+            .as_mut()
+            .unwrap()
+            .primary
+            .as_mut()
+            .unwrap()
+            .limit_window_seconds = Some(60);
+        assert!(format_json(&state, 3600, &sessions)[0]["windows"]["7d"].is_null());
+        assert_eq!(
+            format_json(&State::default(), 0, &BTreeMap::new()),
+            serde_json::json!([])
+        );
+    }
 
     #[test]
     fn usage_shows_live_sessions_and_pending_switches() {

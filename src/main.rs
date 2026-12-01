@@ -116,6 +116,8 @@ enum Commands {
     Usage {
         #[arg(long)]
         live: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// List rate-limit reset credits, soonest expiry first
     Resets {
@@ -458,7 +460,7 @@ fn execute(cli: Cli) -> Result<i32> {
             println!("Refreshed '{alias}'.");
             report_switch(&paths)?;
         }
-        Commands::Usage { live } => {
+        Commands::Usage { live, json } => {
             if live {
                 for alias in store.read()?.accounts.keys() {
                     match usage::fetch(&store, alias) {
@@ -478,6 +480,13 @@ fn execute(cli: Cli) -> Result<i32> {
                     r.pending.as_ref().is_some_and(|p| p != &r.account),
                 )
             }));
+            if json {
+                println!(
+                    "{}",
+                    usage::format_json(&state, chrono::Utc::now().timestamp(), &sessions)
+                );
+                return Ok(0);
+            }
             for line in usage::format_lines_colored(
                 &state,
                 chrono::Utc::now().timestamp(),
